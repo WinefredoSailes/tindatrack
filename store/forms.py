@@ -91,13 +91,23 @@ class ProductForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         client = kwargs.pop('client', None)
         super().__init__(*args, **kwargs)
+        self.client = client
         if client:
             self.fields['category'].queryset = Category.objects.filter(client=client, is_active=True)
 
     def clean_sku(self):
-        # SKU is unique but optional. Store NULL (not '') so several products can have none.
+        # SKU is optional. Store NULL (not '') so several products can have none.
+        # It must be unique within this store only (the DB constraint is per client).
         sku = (self.cleaned_data.get('sku') or '').strip()
-        return sku or None
+        if not sku:
+            return None
+        if self.client is not None:
+            clash = Product.objects.filter(client=self.client, sku=sku)
+            if self.instance.pk:
+                clash = clash.exclude(pk=self.instance.pk)
+            if clash.exists():
+                raise forms.ValidationError('This SKU is already used by another product in your store.')
+        return sku
 
     def clean_selling_price(self):
         price = self.cleaned_data['selling_price']

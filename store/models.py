@@ -188,7 +188,7 @@ class Category(models.Model):
 class Product(models.Model):
     client = models.ForeignKey(Client, on_delete=models.CASCADE, related_name='products', null=True, blank=True)
     name = models.CharField(max_length=200)
-    sku = models.CharField(max_length=50, blank=True, null=True, unique=True)
+    sku = models.CharField(max_length=50, blank=True, null=True)
     category = models.ForeignKey(Category, on_delete=models.PROTECT, related_name='products')
     selling_price = models.DecimalField(max_digits=10, decimal_places=2)
     cost_price = models.DecimalField(max_digits=10, decimal_places=2, default=0)
@@ -200,6 +200,11 @@ class Product(models.Model):
 
     class Meta:
         ordering = ['name']
+        constraints = [
+            # SKUs are unique within a store, not across stores (blank SKUs are stored as NULL).
+            models.UniqueConstraint(fields=['client', 'sku'], condition=models.Q(sku__isnull=False),
+                                    name='unique_product_sku_per_client'),
+        ]
 
     def __str__(self):
         return self.name

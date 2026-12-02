@@ -85,12 +85,32 @@ class UrlSweepTests(StoreTestCase):
         ]
 
     def test_owner_pages_never_500(self):
-        urls = self.static_urls() + self.dynamic_urls()
-        for url in urls:
+        for url in self.static_urls() + self.dynamic_urls():
             with self.subTest(url=url):
                 # get() raises on unhandled exceptions, which is what a 500 is.
-                response = self.owner_client.get(url)
+                if url in self.post_only_urls():
+                    response = self.owner_client.post(url)
+                else:
+                    response = self.owner_client.get(url)
                 self.assertIn(response.status_code, (200, 302), url)
+
+    def post_only_urls(self):
+        return {
+            reverse('archive_product', args=[self.product.pk]),
+            reverse('unarchive_product', args=[self.product.pk]),
+            reverse('deactivate_user', args=[self.teller.pk]),
+            reverse('activate_user', args=[self.teller.pk]),
+        }
+
+    def test_state_changes_reject_get(self):
+        # A GET must never change data (prevents link-based / prefetch-triggered changes).
+        self.product.refresh_from_db()
+        was_active = self.product.is_active
+        for url in self.post_only_urls():
+            with self.subTest(url=url):
+                self.assertEqual(self.owner_client.get(url).status_code, 405)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.is_active, was_active)
 
     def test_teller_pages_never_500(self):
         for url in self.static_urls() + self.dynamic_urls():
@@ -190,7 +210,7 @@ class PermissionTests(StoreTestCase):
         self.assertEqual(response.context['target_user'].username, 'teller')
 
     def test_deactivate_self_is_blocked(self):
-        self.owner_client.get(reverse('deactivate_user', args=[self.owner.pk]))
+        self.owner_client.post(reverse('deactivate_user', args=[self.owner.pk]))
         self.owner.refresh_from_db()
         self.assertTrue(self.owner.is_active)
 
@@ -412,10 +432,10 @@ class PurchaseTests(StoreTestCase):
         self.assertEqual(Product.objects.filter(sku='COKE-350').count(), 1)
 
     def test_archive_and_restore(self):
-        self.owner_client.get(reverse('archive_product', args=[self.product.pk]))
+        self.owner_client.post(reverse('archive_product', args=[self.product.pk]))
         self.product.refresh_from_db()
         self.assertFalse(self.product.is_active)
-        self.owner_client.get(reverse('unarchive_product', args=[self.product.pk]))
+        self.owner_client.post(reverse('unarchive_product', args=[self.product.pk]))
         self.product.refresh_from_db()
         self.assertTrue(self.product.is_active)
 
@@ -554,3 +574,35 @@ class RegressionTests(StoreTestCase):
         self.assertEqual(response.status_code, 200)
         self.owner.refresh_from_db()
         self.assertEqual(self.owner.profile.role, 'owner')
+
+
+class SkuScopeTests(TestCase):
+    """SKUs must be unique within a store, not across stores."""
+
+    def setUp(self):
+        from store.models import Client as StoreClient, Category
+        self.a = StoreClient.objects.create(name='Store A', subdomain='sku-a', subscription_status='active')
+        self.b = StoreClient.objects.create(name='Store B', subdomain='sku-b', subscription_status='active')
+        self.cat_a = Category.objects.create(client=self.a, name='Drinks')
+        self.cat_b = Category.objects.create(client=self.b, name='Drinks')
+
+    def test_same_sku_allowed_in_different_stores(self):
+        from store.models import Product
+        Product.objects.create(client=self.a, name='Coke', sku='SKU-1', category=self.cat_a, selling_price=10)
+        Product.objects.create(client=self.b, name='Coke', sku='SKU-1', category=self.cat_b, selling_price=10)
+        self.assertEqual(Product.objects.filter(sku='SKU-1').count(), 2)
+
+    def test_duplicate_sku_in_same_store_rejected_by_form(self):
+        from store.forms import ProductForm
+        from store.models import Product
+        Product.objects.create(client=self.a, name='Coke', sku='SKU-2', category=self.cat_a, selling_price=10)
+        form = ProductForm({'name': 'Pepsi', 'sku': 'SKU-2', 'category': self.cat_a.pk,
+                            'selling_price': '12', 'cost_price': '8', 'reorder_level': '5'}, client=self.a)
+        self.assertFalse(form.is_valid())
+        self.assertIn('sku', form.errors)
+
+    def test_blank_sku_allowed_for_many_products(self):
+        from store.models import Product
+        Product.objects.create(client=self.a, name='P1', sku=None, category=self.cat_a, selling_price=10)
+        Product.objects.create(client=self.a, name='P2', sku=None, category=self.cat_a, selling_price=10)
+        self.assertEqual(Product.objects.filter(client=self.a, sku__isnull=True).count(), 2)

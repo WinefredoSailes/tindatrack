@@ -750,5 +750,26 @@
         })();
     </script>
     {% block extra_js %}{% endblock %}
+<!-- Confirm modal helpers: state changes go through a CSRF-protected POST form -->
+<script>
+    const CSRF_TOKEN = "{{ csrf_token }}";
+    function confirmAction(message, url) {
+        document.getElementById('confirmMessage').textContent = message;
+        window.pendingPostUrl = url;
+        document.getElementById('confirmModal').classList.remove('hidden');
+    }
+    function submitConfirm() {
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.action = window.pendingPostUrl;
+        const token = document.createElement('input');
+        token.type = 'hidden';
+        token.name = 'csrfmiddlewaretoken';
+        token.value = CSRF_TOKEN;
+        form.appendChild(token);
+        document.body.appendChild(form);
+        form.submit();
+    }
+</script>
 </body>
 </html>

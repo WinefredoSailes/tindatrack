@@ -184,7 +184,7 @@ class SmokeTests(TestCase):
 
     def test_archive_product(self):
         self.test_client.login(username='owner', password='owner123')
-        r = self.test_client.get(reverse('archive_product', args=[self.product.id]))
+        r = self.test_client.post(reverse('archive_product', args=[self.product.id]))
         self.assertRedirects(r, reverse('products'))
         self.product.refresh_from_db()
         self.assertFalse(self.product.is_active)
@@ -193,7 +193,7 @@ class SmokeTests(TestCase):
         self.product.is_active = False
         self.product.save()
         self.test_client.login(username='owner', password='owner123')
-        r = self.test_client.get(reverse('unarchive_product', args=[self.product.id]))
+        r = self.test_client.post(reverse('unarchive_product', args=[self.product.id]))
         self.assertRedirects(r, reverse('products'))
         self.product.refresh_from_db()
         self.assertTrue(self.product.is_active)

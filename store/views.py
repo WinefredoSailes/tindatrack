@@ -19,7 +19,7 @@ from django.db.models import Sum, Count, Q, F
 from django.db.models.functions import Coalesce
 from django.http import Http404, HttpResponse, JsonResponse
 from django.templatetags.static import static
-from django.views.decorators.http import require_http_methods
+from django.views.decorators.http import require_http_methods, require_POST
 from django.utils import timezone
 
 from .models import Client, ClientLog, ClientPayment, SubscriptionPlan, Category, Product, StockBatch, Sale, SaleItem, Purchase, UserProfile, CreditRecord, CreditItem, CreditPayment
@@ -397,6 +397,7 @@ def edit_product(request, pk):
 
 @login_required
 @owner_required
+@require_POST
 def archive_product(request, pk):
     client = get_client(request)
     product = get_object_or_404(Product, pk=pk, client=client)
@@ -408,6 +409,7 @@ def archive_product(request, pk):
 
 @login_required
 @owner_required
+@require_POST
 def unarchive_product(request, pk):
     client = get_client(request)
     product = get_object_or_404(Product, pk=pk, client=client)
@@ -952,6 +954,7 @@ def edit_user(request, pk):
 
 @login_required
 @owner_required
+@require_POST
 def deactivate_user(request, pk):
     client = get_client(request)
     user = get_object_or_404(User, pk=pk, profile__client=client)
@@ -966,6 +969,7 @@ def deactivate_user(request, pk):
 
 @login_required
 @owner_required
+@require_POST
 def activate_user(request, pk):
     client = get_client(request)
     user = get_object_or_404(User, pk=pk, profile__client=client)
@@ -979,12 +983,13 @@ def activate_user(request, pk):
 
 @login_required
 @teller_can_view
+@require_http_methods(["GET", "POST"])
 def credit_list(request):
     client = get_client(request)
     filter_status = request.GET.get('status', 'all')
     
-    # Recalculate balances if needed
-    if request.GET.get('recalculate') == '1':
+    # Recalculate balances if needed (POST only: it writes to the database)
+    if request.method == 'POST' and request.POST.get('recalculate') == '1':
         for credit in CreditRecord.objects.filter(client=client):
             paid = credit.payments.aggregate(total=Sum('amount'))['total'] or 0
             credit.remaining_balance = credit.total_amount - paid
@@ -997,6 +1002,7 @@ def credit_list(request):
                 credit.status = 'unpaid'
             credit.save()
         messages.success(request, 'Credit balances recalculated.')
+        return redirect('credit_list')
     
     credits = CreditRecord.objects.filter(client=client)
     

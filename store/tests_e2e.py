@@ -507,14 +507,14 @@ class E2ETests(TestCase):
 
     def test_deactivate_self_blocked(self):
         self.login('owner', 'owner123')
-        r = self.test_client.get(reverse('deactivate_user', args=[self.owner.id]))
+        r = self.test_client.post(reverse('deactivate_user', args=[self.owner.id]))
         self.assertRedirects(r, reverse('users'))
         self.owner.refresh_from_db()
         self.assertTrue(self.owner.is_active)
 
     def test_deactivate_teller(self):
         self.login('owner', 'owner123')
-        r = self.test_client.get(reverse('deactivate_user', args=[self.teller.id]))
+        r = self.test_client.post(reverse('deactivate_user', args=[self.teller.id]))
         self.assertRedirects(r, reverse('users'))
         self.teller.refresh_from_db()
         self.assertFalse(self.teller.is_active)
@@ -528,7 +528,7 @@ class E2ETests(TestCase):
         self.teller.is_active = False
         self.teller.save()
         self.login('owner', 'owner123')
-        r = self.test_client.get(reverse('activate_user', args=[self.teller.id]))
+        r = self.test_client.post(reverse('activate_user', args=[self.teller.id]))
         self.assertRedirects(r, reverse('users'))
         self.teller.refresh_from_db()
         self.assertTrue(self.teller.is_active)
