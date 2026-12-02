@@ -36,8 +36,11 @@ if profile_count:
     print(f'Assigned {profile_count} user profiles to default client')
 
 # Create superuser if not exists
-ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'admin123')
-if not User.objects.filter(username='admin').exists():
+# No default password: the admin account is only created when ADMIN_PASSWORD is set.
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '')
+if not User.objects.filter(username='admin').exists() and not ADMIN_PASSWORD:
+    print('WARNING: ADMIN_PASSWORD is not set; skipping creation of the admin account.')
+elif not User.objects.filter(username='admin').exists():
     user = User.objects.create_superuser(
         username='admin',
         email='admin@example.com',
