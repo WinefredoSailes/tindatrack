@@ -41,9 +41,9 @@ class Client(models.Model):
         if self.subscription_status == 'active':
             return True
         if self.subscription_status == 'trial' and self.trial_end_date:
-            return self.trial_end_date >= timezone.now().date()
+            return self.trial_end_date >= timezone.localdate()
         if self.subscription_status == 'expired' and self.paid_until_date:
-            return self.paid_until_date >= timezone.now().date()
+            return self.paid_until_date >= timezone.localdate()
         return False
 
     @property
@@ -51,7 +51,7 @@ class Client(models.Model):
         if self.subscription_status in ('active', 'trial'):
             return True
         if self.subscription_status == 'expired' and self.paid_until_date:
-            return self.paid_until_date >= timezone.now().date()
+            return self.paid_until_date >= timezone.localdate()
         return False
 
     @property
@@ -76,7 +76,7 @@ class Client(models.Model):
 
     @property
     def days_until_expiry(self):
-        today = timezone.now().date()
+        today = timezone.localdate()
         if self.subscription_status == 'active':
             return 999
         if self.subscription_status == 'free':
@@ -229,11 +229,11 @@ class Product(models.Model):
         if not self.track_expiry:
             return []
         from datetime import timedelta
-        warning_date = timezone.now().date() + timedelta(days=7)
+        warning_date = timezone.localdate() + timedelta(days=7)
         return self.stock_batches.filter(
             remaining_quantity__gt=0,
             expiry_date__lte=warning_date,
-            expiry_date__gte=timezone.now().date()
+            expiry_date__gte=timezone.localdate()
         )
 
     @property
@@ -242,7 +242,7 @@ class Product(models.Model):
             return []
         return self.stock_batches.filter(
             remaining_quantity__gt=0,
-            expiry_date__lt=timezone.now().date()
+            expiry_date__lt=timezone.localdate()
         )
 
 
@@ -266,14 +266,14 @@ class StockBatch(models.Model):
     def is_expired(self):
         if not self.expiry_date:
             return False
-        return self.expiry_date < timezone.now().date()
+        return self.expiry_date < timezone.localdate()
 
     @property
     def is_near_expiry(self):
         if not self.expiry_date:
             return False
         from datetime import timedelta
-        return self.expiry_date <= timezone.now().date() + timedelta(days=7)
+        return self.expiry_date <= timezone.localdate() + timedelta(days=7)
 
 
 class Sale(models.Model):

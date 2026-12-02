@@ -131,6 +131,20 @@ Copy `.env.example` to `.env` and configure:
 ### Theme
 - 10 themes: Dark (Blue, Purple, Red, Green) and Light (Blue, Pink, Purple, Green, Red, Orange)
 
+## Install as an App (PWA)
+
+TindaTrack is a Progressive Web App. It runs in the browser and can be installed to the home screen.
+
+- **Android (Chrome):** open the site, then tap **Install TindaTrack** (the in-app button) or the browser menu > **Install app**.
+- **iPhone (Safari):** open the site, tap **Share** > **Add to Home Screen**. iOS has no install prompt, so this step is manual.
+
+Requirements:
+- Serve the app over **HTTPS** in production (Render provides this). Service workers and camera barcode scanning only work on HTTPS or `localhost`.
+- The service worker caches the app shell and static assets only. HTML pages, `/api/` and `/admin/` are never cached, so live data is always fetched from the server. Offline visits show `/offline/`.
+- Sales are not queued while offline. Keep connectivity when recording sales.
+
+Relevant files: `static/manifest.json` (served at `/manifest.webmanifest`), `static/sw.js` (served at `/sw.js`), `static/icons/`, `templates/offline.html`.
+
 ## Multi-Tenant Architecture
 
 The system is built with multi-tenant support (single database, client FK on all models).

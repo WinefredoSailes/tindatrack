@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+{% load static %}<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -272,15 +272,20 @@
         }
         input[type="checkbox"] {
             accent-color: var(--color-primary-light);
-            width: 1rem;
-            height: 1rem;
+            width: 1.25rem;
+            height: 1.25rem;
         }
     </style>
-    <link rel="manifest" href="/static/manifest.json">
+    <!-- PWA: installable app on Android, iPhone and desktop -->
+    <link rel="manifest" href="{% url 'pwa_manifest' %}">
     <meta name="theme-color" content="#1E3A8A">
+    <meta name="application-name" content="TindaTrack">
+    <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+    <meta name="apple-mobile-web-app-title" content="TindaTrack">
+    <link rel="icon" href="{% static 'icons/icon-192.png' %}" type="image/png">
+    <link rel="apple-touch-icon" href="{% static 'icons/apple-touch-icon.png' %}">
     {% block extra_css %}{% endblock %}
 </head>
 <body class="bg-bg-main text-text-primary min-h-screen">
@@ -316,7 +321,7 @@
 
             <!-- Theme Selector -->
             <div id="themeSection" class="px-4 py-2 border-b border-border">
-                <button type="button" onclick="console.log('theme clicked'); toggleThemeMenu()" class="w-full flex items-center gap-2 p-2 rounded-lg hover:bg-bg-hover text-text-secondary">
+                <button type="button" onclick="console.log('theme clicked'); toggleThemeMenu()" class="w-full flex items-center gap-2 p-2 min-h-[40px] rounded-lg hover:bg-bg-hover text-text-secondary">
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
                     </svg>
@@ -470,7 +475,7 @@
                             {% if user.profile.is_owner %}Owner{% else %}Teller{% endif %}
                         </p>
                     </div>
-                    <button type="button" onclick="confirmLogout()" class="p-2 hover:bg-bg-hover rounded-lg text-danger" title="Logout">
+                    <button type="button" onclick="confirmLogout()" class="p-2 min-h-[40px] min-w-[40px] flex items-center justify-center hover:bg-bg-hover rounded-lg text-danger" title="Logout">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
                         </svg>
@@ -703,13 +708,47 @@
     {% block login_content %}{% endblock %}
     {% endif %}
 
-    {% if user.is_authenticated %}
+    <!-- PWA: install button (shown only when the browser says the app can be installed) -->
+    <button type="button" id="installAppBtn" hidden
+            class="fixed bottom-20 right-4 lg:bottom-4 z-40 px-4 py-2 rounded-lg bg-primary-light text-white shadow-lg hover:opacity-90">
+        Install TindaTrack
+    </button>
+
     <script>
+        // Service worker: installability + offline shell. Works on localhost or HTTPS only.
         if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('/static/sw.js');
+            window.addEventListener('load', function () {
+                navigator.serviceWorker.register('{% url "service_worker" %}').catch(function (err) {
+                    console.warn('Service worker registration failed:', err);
+                });
+            });
         }
+
+        // Install prompt (Chrome/Edge/Android)
+        (function () {
+            var deferredPrompt = null;
+            var btn = document.getElementById('installAppBtn');
+            window.addEventListener('beforeinstallprompt', function (e) {
+                e.preventDefault();
+                deferredPrompt = e;
+                if (btn) btn.hidden = false;
+            });
+            if (btn) {
+                btn.addEventListener('click', function () {
+                    if (!deferredPrompt) return;
+                    deferredPrompt.prompt();
+                    deferredPrompt.userChoice.finally(function () {
+                        deferredPrompt = null;
+                        btn.hidden = true;
+                    });
+                });
+            }
+            window.addEventListener('appinstalled', function () {
+                deferredPrompt = null;
+                if (btn) btn.hidden = true;
+            });
+        })();
     </script>
-    {% endif %}
     {% block extra_js %}{% endblock %}
 </body>
 </html>

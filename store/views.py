@@ -1,23 +1,41 @@
+import calendar
+import json
+import logging
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from functools import wraps
+from pathlib import Path
+
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.contrib.auth import login, logout, authenticate
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.contrib import messages
+from django.contrib.staticfiles import finders
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.db.models import Sum, Count, Q, F
-from decimal import Decimal
-from django.http import JsonResponse
+from django.db.models.functions import Coalesce
+from django.http import Http404, HttpResponse, JsonResponse
+from django.templatetags.static import static
 from django.views.decorators.http import require_http_methods
 from django.utils import timezone
-from datetime import timedelta
-import json
 
 from .models import Client, ClientLog, ClientPayment, SubscriptionPlan, Category, Product, StockBatch, Sale, SaleItem, Purchase, UserProfile, CreditRecord, CreditItem, CreditPayment
 from .forms import (
     LoginForm, UserCreationForm, UserEditForm,
     CategoryForm, ProductForm, PurchaseForm, SaleForm
 )
+
+logger = logging.getLogger(__name__)
+
+MAX_CART_QUANTITY = 100_000
+MAX_CUSTOMER_NAME = 200
+MAX_INT32 = 2_147_483_647
+VALID_PAYMENT_TYPES = {'cash', 'gcash', 'other', 'credit'}
+REPORT_TYPES = {'daily', 'monthly', 'inventory', 'credit', 'velocity'}
+TELLER_ALLOWED_VIEWS = {'dashboard', 'pos', 'products', 'logout', 'process_sale', 'credit_list', 'credit_add_payment'}
 
 
 # Tenant helper
@@ -27,27 +45,70 @@ def get_client(request):
     return None
 
 
+def _role(user):
+    """'owner', 'teller', or None. A user with no profile has no role."""
+    profile = getattr(user, 'profile', None)
+    return profile.role if profile else None
+
+
 # Decorator for owner-only views
 def owner_required(view_func):
+    @wraps(view_func)
     def wrapper(request, *args, **kwargs):
-        if not hasattr(request.user, 'profile') or not request.user.profile.is_owner:
+        if _role(request.user) != 'owner':
             messages.error(request, "You don't have permission to access this page.")
             return redirect('dashboard')
         return view_func(request, *args, **kwargs)
     return wrapper
 
 
-# Decorator for teller-restricted views
+# Decorator for teller-restricted views. Anyone who is not an owner (including
+# users with no profile) is limited to TELLER_ALLOWED_VIEWS.
 def teller_can_view(view_func):
+    @wraps(view_func)
     def wrapper(request, *args, **kwargs):
-        if hasattr(request.user, 'profile') and request.user.profile.is_teller:
-            # Tellers can only access certain views
-            allowed = ['dashboard', 'pos', 'products', 'logout', 'process_sale', 'credit_list', 'credit_add_payment']
-            if view_func.__name__ not in allowed:
-                messages.error(request, "You don't have permission to access this page.")
-                return redirect('dashboard')
+        if _role(request.user) != 'owner' and view_func.__name__ not in TELLER_ALLOWED_VIEWS:
+            messages.error(request, "You don't have permission to access this page.")
+            return redirect('dashboard')
         return view_func(request, *args, **kwargs)
     return wrapper
+
+
+def _parse_iso_date(value):
+    try:
+        return datetime.strptime(value, '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_plain_int(value):
+    return isinstance(value, str) and value.isascii() and value.isdigit()
+
+
+# ==================== PWA ====================
+
+def pwa_manifest(request):
+    """Served from static/manifest.json (same file the static checks read)."""
+    path = finders.find('manifest.json')
+    if not path:
+        raise Http404('Manifest not found')
+    manifest = json.loads(Path(path).read_text(encoding='utf-8'))
+    return JsonResponse(manifest, content_type='application/manifest+json')
+
+
+def service_worker(request):
+    """Served from the site root so its scope covers the whole app."""
+    path = finders.find('sw.js')
+    if not path:
+        raise Http404('Service worker not found')
+    response = HttpResponse(Path(path).read_bytes(), content_type='application/javascript')
+    response['Service-Worker-Allowed'] = '/'
+    response['Cache-Control'] = 'no-cache'
+    return response
+
+
+def offline(request):
+    return render(request, 'offline.html')
 
 
 # ==================== AUTH VIEWS ====================
@@ -75,11 +136,11 @@ def login_view(request):
                     # Show warning 3 days before trial or payment expiry
                     if not user.is_superuser:
                         if client.subscription_status == 'trial' and client.trial_end_date:
-                            days_left = (client.trial_end_date - timezone.now().date()).days
+                            days_left = (client.trial_end_date - timezone.localdate()).days
                             if 0 < days_left <= 3:
                                 messages.warning(request, f'Your trial ends in {days_left} day{"s" if days_left > 1 else ""}. Please contact support to renew.')
                         elif client.subscription_status != 'active' and client.paid_until_date:
-                            days_left = (client.paid_until_date - timezone.now().date()).days
+                            days_left = (client.paid_until_date - timezone.localdate()).days
                             if 0 < days_left <= 3:
                                 messages.warning(request, f'Your subscription ends in {days_left} day{"s" if days_left > 1 else ""}. Please contact support to renew.')
                 login(request, user)
@@ -152,7 +213,7 @@ def logout_view(request):
 @teller_can_view
 def dashboard(request):
     client = get_client(request)
-    today = timezone.now().date()
+    today = timezone.localdate()
 
     # Today's sales
     today_sales = Sale.objects.filter(client=client, sale_date__date=today)
@@ -199,7 +260,7 @@ def dashboard(request):
     expiring_clients = []
     expired_clients = []
     if request.user.is_superuser:
-        today = timezone.now().date()
+        today = timezone.localdate()
         for c in Client.objects.filter(is_active=True):
             if c.status_display == 'expired':
                 expired_clients.append(c)
@@ -241,8 +302,10 @@ def products(request):
     if search:
         products_qs = products_qs.filter(Q(name__icontains=search) | Q(sku__icontains=search))
 
-    if category_filter:
-        products_qs = products_qs.filter(category_id=category_filter)
+    # Ignore a non-numeric or out-of-range category instead of a 500
+    # (SQLite raises OverflowError for integers beyond 64 bits).
+    if category_filter and _is_plain_int(category_filter) and int(category_filter) <= MAX_INT32:
+        products_qs = products_qs.filter(category_id=int(category_filter))
 
     # Stock filters convert to list (can't paginate queryset after)
     if stock_filter == 'low':
@@ -411,8 +474,11 @@ def pos(request):
 
     if search:
         products = products.filter(Q(name__icontains=search) | Q(sku__icontains=search))
-    if category_id and category_id.isdigit():
-        products = products.filter(category_id=category_id)
+    # Ignore non-numeric or out-of-range ids instead of a 500 (SQLite overflows past 64 bits).
+    if not (_is_plain_int(category_id) and int(category_id) <= MAX_INT32):
+        category_id = ''
+    if category_id:
+        products = products.filter(category_id=int(category_id))
 
     paginator = Paginator(products, 25)
     page_number = request.GET.get('page', 1)
@@ -421,11 +487,82 @@ def pos(request):
     context = {
         'products': page_obj,
         'search': search,
-        'category_id': int(category_id) if category_id and category_id.isdigit() else '',
+        'category_id': int(category_id) if category_id else '',
         'categories': categories,
         'page_obj': page_obj,
     }
     return render(request, 'pos.html', context)
+
+
+class CartError(Exception):
+    """A problem the teller can fix (bad quantity, not enough stock, ...). Shown as a 400."""
+
+
+def _sale_error(message, status=400):
+    return JsonResponse({'success': False, 'error': message}, status=status)
+
+
+def _parse_cart(raw_items, client):
+    """Validate the cart and return [(product, quantity), ...] with duplicate lines merged.
+    Only this client's active products are accepted."""
+    if not isinstance(raw_items, list) or not raw_items:
+        raise CartError('No items in cart')
+
+    quantities = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise CartError('Invalid cart item')
+        try:
+            product_id = int(item.get('product_id'))
+            quantity = int(item.get('quantity'))
+        except (TypeError, ValueError):
+            raise CartError('Each item needs a valid product and quantity')
+        if quantity < 1:
+            raise CartError('Quantity must be at least 1')
+        if quantity > MAX_CART_QUANTITY:
+            raise CartError('Quantity is too large')
+        quantities[product_id] = quantities.get(product_id, 0) + quantity
+
+    by_id = {p.pk: p for p in Product.objects.filter(
+        client=client, pk__in=quantities.keys(), is_active=True)}
+    lines = []
+    for product_id, quantity in quantities.items():
+        product = by_id.get(product_id)
+        if product is None:
+            raise CartError('An item in the cart is no longer available. Please refresh the page.')
+        lines.append((product, quantity))
+    return lines
+
+
+def _allocate_stock(product, quantity, today):
+    """Take `quantity` units from the product's usable batches, oldest first (FIFO).
+    Expired batches are skipped. Returns the units taken from each batch.
+    Must run inside transaction.atomic(); raises CartError (rolling back the sale)
+    when there is not enough stock."""
+    batches = (product.stock_batches
+               .select_for_update()
+               .filter(remaining_quantity__gt=0)
+               .exclude(expiry_date__lt=today)
+               .order_by('purchase_date', 'expiry_date', 'id'))
+
+    needed = quantity
+    taken = []
+    for batch in batches:
+        if needed == 0:
+            break
+        take = min(batch.remaining_quantity, needed)
+        batch.remaining_quantity -= take
+        batch.save(update_fields=['remaining_quantity'])
+        taken.append(take)
+        needed -= take
+
+    if needed > 0:
+        available = quantity - needed
+        raise CartError(
+            f'Not enough stock for {product.name}. Only {available} available, '
+            f'but {quantity} requested.'
+        )
+    return taken
 
 
 @login_required
@@ -434,137 +571,91 @@ def pos(request):
 def process_sale(request):
     client = get_client(request)
     try:
-        data = json.loads(request.body)
-        items = data.get('items', [])
-        payment_type = data.get('payment_type', 'cash')
-        customer_name = data.get('customer_name', '').strip()
+        data = json.loads(request.body or b'{}')
+    except (ValueError, UnicodeDecodeError):
+        return _sale_error('Invalid request data.')
+    if not isinstance(data, dict):
+        return _sale_error('Invalid request data.')
 
-        if not items:
-            return JsonResponse({'success': False, 'error': 'No items in cart'})
+    payment_type = str(data.get('payment_type', 'cash'))
+    if payment_type not in VALID_PAYMENT_TYPES:
+        return _sale_error('Unknown payment type.')
 
-        # Calculate total
-        total = 0
-        for item in items:
-            product = Product.objects.get(pk=item['product_id'], client=client)
-            total += product.selling_price * item['quantity']
+    customer_name = str(data.get('customer_name') or '').strip()
+    if len(customer_name) > MAX_CUSTOMER_NAME:
+        return _sale_error(f'Customer name must be {MAX_CUSTOMER_NAME} characters or fewer.')
 
-        # Handle Credit / Utang
-        if payment_type == 'credit':
-            if not customer_name:
-                return JsonResponse({'success': False, 'error': 'Customer name required for credit'})
-            
-            # Check if customer already has unpaid or partial credit
-            existing_credit = CreditRecord.objects.filter(
+    today = timezone.localdate()
+
+    try:
+        # One transaction: a failure part-way leaves no sale, credit record or stock change.
+        with transaction.atomic():
+            lines = _parse_cart(data.get('items'), client)
+            total = sum((product.selling_price * qty for product, qty in lines), Decimal('0'))
+
+            if payment_type == 'credit':
+                if not customer_name:
+                    raise CartError('Customer name required for credit')
+
+                existing_credit = (CreditRecord.objects.select_for_update()
+                                   .filter(client=client, customer_name__iexact=customer_name,
+                                           status__in=['unpaid', 'partial'])
+                                   .first())
+                if existing_credit:
+                    existing_credit.total_amount += total
+                    existing_credit.remaining_balance += total
+                    existing_credit.save()
+                    credit = existing_credit
+                    message = f'Added to existing credit for {customer_name}. Total owed: ₱{existing_credit.remaining_balance}'
+                else:
+                    credit = CreditRecord.objects.create(
+                        client=client,
+                        customer_name=customer_name,
+                        total_amount=total,
+                        remaining_balance=total,
+                        status='unpaid',
+                        created_by=request.user
+                    )
+                    message = f'Credit / Utang recorded for {customer_name}!'
+
+                for product, quantity in lines:
+                    CreditItem.objects.create(
+                        client=client,
+                        credit_record=credit,
+                        product=product,
+                        quantity=quantity,
+                        unit_price=product.selling_price,
+                        subtotal=product.selling_price * quantity,
+                    )
+                    _allocate_stock(product, quantity, today)
+
+                return JsonResponse({'success': True, 'sale_id': credit.id, 'total': str(total), 'message': message})
+
+            # Regular sale (cash, gcash, other)
+            sale = Sale.objects.create(
                 client=client,
-                customer_name__iexact=customer_name,
-                status__in=['unpaid', 'partial']
-            ).first()
-            
-            if existing_credit:
-                # Add to existing credit record
-                existing_credit.total_amount += total
-                existing_credit.remaining_balance += total
-                existing_credit.save()
-                credit = existing_credit
-                message = f'Added to existing credit for {customer_name}. Total owed: ₱{existing_credit.remaining_balance}'
-            else:
-                # Create new credit record
-                credit = CreditRecord.objects.create(
-                    client=client,
-                    customer_name=customer_name,
-                    total_amount=total,
-                    remaining_balance=total,
-                    status='unpaid',
-                    created_by=request.user
-                )
-                message = f'Credit / Utang recorded for {customer_name}!'
-            
-            # Create credit items (snapshot of products)
-            for item in items:
-                product = Product.objects.get(pk=item['product_id'], client=client)
-                quantity = item['quantity']
-                unit_price = product.selling_price
-                subtotal = unit_price * quantity
-                
-                CreditItem.objects.create(
-                    client=client,
-                    credit_record=credit,
-                    product=product,
-                    quantity=quantity,
-                    unit_price=unit_price,
-                    subtotal=subtotal
-                )
-                
-                # Deduct inventory (FIFO) - same as regular sale
-                quantity_needed = quantity
-                batches = product.stock_batches.filter(
-                    remaining_quantity__gt=0
-                ).order_by('purchase_date', 'expiry_date')
-                
-                for batch in batches:
-                    if quantity_needed <= 0:
-                        break
-                    if batch.is_expired:
-                        continue
-                    
-                    deduct = min(batch.remaining_quantity, quantity_needed)
-                    batch.remaining_quantity -= deduct
-                    batch.save()
-                    quantity_needed -= deduct
-            
-            return JsonResponse({'success': True, 'sale_id': credit.id, 'total': str(total), 'message': message})
-
-        # Regular sale (cash, gcash, other)
-        sale = Sale.objects.create(
-            client=client,
-            total_amount=total,
-            payment_type=payment_type,
-            created_by=request.user
-        )
-
-        # Process each item with FIFO
-        for item in items:
-            product = Product.objects.get(pk=item['product_id'], client=client)
-            quantity_needed = item['quantity']
-
-            batches = product.stock_batches.filter(
-                remaining_quantity__gt=0
-            ).order_by('purchase_date', 'expiry_date')
-
-            for batch in batches:
-                if quantity_needed <= 0:
-                    break
-                if batch.is_expired:
-                    continue
-
-                deduct = min(batch.remaining_quantity, quantity_needed)
-                batch.remaining_quantity -= deduct
-                batch.save()
-                quantity_needed -= deduct
-
-                SaleItem.objects.create(
-                    client=client,
-                    sale=sale,
-                    product=product,
-                    quantity=deduct,
-                    unit_price=product.selling_price,
-                    subtotal=product.selling_price * deduct
-                )
-
-            if quantity_needed > 0:
-                SaleItem.objects.create(
-                    client=client,
-                    sale=sale,
-                    product=product,
-                    quantity=quantity_needed,
-                    unit_price=product.selling_price,
-                    subtotal=product.selling_price * quantity_needed
-                )
+                total_amount=total,
+                payment_type=payment_type,
+                created_by=request.user
+            )
+            for product, quantity in lines:
+                for taken in _allocate_stock(product, quantity, today):
+                    SaleItem.objects.create(
+                        client=client,
+                        sale=sale,
+                        product=product,
+                        quantity=taken,
+                        unit_price=product.selling_price,
+                        subtotal=product.selling_price * taken,
+                    )
 
         return JsonResponse({'success': True, 'sale_id': sale.id, 'total': str(total)})
 
-    except Exception as e:
-        return JsonResponse({'success': False, 'error': str(e)})
+    except CartError as e:
+        return _sale_error(str(e))
+    except Exception:
+        logger.exception('process_sale failed for user %s', request.user.pk)
+        return _sale_error('Something went wrong while saving the sale. Nothing was recorded.', status=500)
 
 
 # ==================== PURCHASE / STOCK IN ====================
@@ -601,20 +692,25 @@ def purchase(request):
 def reports(request):
     client = get_client(request)
     report_type = request.GET.get('type', 'daily')
+    if report_type not in REPORT_TYPES:
+        report_type = 'daily'
     date_str = request.GET.get('date', '')
     month_str = request.GET.get('month', '')
 
-    today = timezone.now().date()
+    today = timezone.localdate()
 
     history_days = client.reports_history_days
     min_history_date = today - timedelta(days=history_days - 1) if history_days else None
     history_clamped = False
 
     if report_type == 'daily':
+        selected_date = today
         if date_str:
-            selected_date = timezone.datetime.strptime(date_str, '%Y-%m-%d').date()
-        else:
-            selected_date = today
+            parsed = _parse_iso_date(date_str)
+            if parsed is None:
+                messages.error(request, 'Invalid date. Showing today instead.')
+            else:
+                selected_date = parsed
 
         if min_history_date and selected_date < min_history_date:
             selected_date = min_history_date
@@ -645,19 +741,16 @@ def reports(request):
         }
 
     elif report_type == 'monthly':
+        start_date = None
         if month_str:
-            year, month = map(int, month_str.split('-'))
-            start_date = timezone.datetime(year, month, 1).date()
-            if month == 12:
-                end_date = timezone.datetime(year + 1, 1, 1).date() - timedelta(days=1)
-            else:
-                end_date = timezone.datetime(year, month + 1, 1).date() - timedelta(days=1)
-        else:
+            try:
+                year_str, month_part = month_str.split('-', 1)
+                start_date = date(int(year_str), int(month_part), 1)
+            except (ValueError, TypeError):
+                messages.error(request, 'Invalid month. Showing this month instead.')
+        if start_date is None:
             start_date = today.replace(day=1)
-            if today.month == 12:
-                end_date = today.replace(year=today.year + 1, month=1, day=1) - timedelta(days=1)
-            else:
-                end_date = today.replace(month=today.month + 1, day=1) - timedelta(days=1)
+        end_date = start_date.replace(day=calendar.monthrange(start_date.year, start_date.month)[1])
 
         if min_history_date and start_date < min_history_date:
             start_date = min_history_date
@@ -717,7 +810,7 @@ def reports(request):
         }
     
     elif report_type == 'credit':
-        today = timezone.now().date()
+        today = timezone.localdate()
         
         credit_new_today = CreditRecord.objects.filter(client=client, created_at__date=today).aggregate(
             total=Sum('total_amount')
@@ -753,7 +846,7 @@ def reports(request):
             'credit_records': credit_records,
         }
 
-    elif report_type == 'velocity':
+    else:  # 'velocity'
         sale_items = SaleItem.objects.filter(client=client)
         if min_history_date:
             sale_items = sale_items.filter(sale__sale_date__date__gte=min_history_date)
@@ -837,17 +930,24 @@ def edit_user(request, pk):
                         request,
                         'Free plan includes 1 teller. Upgrade to Premium for unlimited tellers.'
                     )
-                    return render(request, 'user_form.html', {'form': form, 'user': user, 'title': 'Edit User'})
+                    return render(request, 'user_form.html', {'form': form, 'target_user': user, 'title': 'Edit User'})
+            if user == request.user and (
+                form.cleaned_data['role'] != 'owner' or not form.cleaned_data['is_active']
+            ):
+                messages.error(request, "You cannot remove your own owner access or deactivate yourself.")
+                return render(request, 'user_form.html', {'form': form, 'target_user': user, 'title': 'Edit User'})
             user = form.save()
-            if hasattr(user, 'profile'):
-                user.profile.role = form.cleaned_data['role']
-                user.profile.save()
+            # Users created outside this form (e.g. Django admin) may have no profile yet.
+            UserProfile.objects.update_or_create(
+                user=user, defaults={'role': form.cleaned_data['role'], 'client': client}
+            )
             messages.success(request, 'User updated successfully!')
             return redirect('users')
     else:
         form = UserEditForm(instance=user)
 
-    return render(request, 'user_form.html', {'form': form, 'user': user, 'title': 'Edit User'})
+    # Named target_user (not "user") so the navbar keeps showing the logged-in user.
+    return render(request, 'user_form.html', {'form': form, 'target_user': user, 'title': 'Edit User'})
 
 
 @login_required
@@ -924,33 +1024,40 @@ def credit_list(request):
 @teller_can_view
 def credit_add_payment(request, pk):
     client = get_client(request)
-    credit = get_object_or_404(CreditRecord, pk=pk, client=client)
-    
-    if request.method == 'POST':
-        try:
-            amount_str = request.POST.get('amount', '')
-            if not amount_str:
-                messages.error(request, 'Please enter an amount.')
-                return redirect('credit_list')
-            
-            amount = Decimal(str(amount_str))
-            if amount <= 0:
-                messages.error(request, 'Please enter a valid amount.')
-                return redirect('credit_list')
-            
+    if request.method != 'POST':
+        return redirect('credit_list')
+
+    amount_str = request.POST.get('amount', '').strip()
+    if not amount_str:
+        messages.error(request, 'Please enter an amount.')
+        return redirect('credit_list')
+
+    try:
+        amount = Decimal(amount_str).quantize(Decimal('0.01'))
+    except (InvalidOperation, ValueError):
+        messages.error(request, 'Invalid amount. Please enter a number.')
+        return redirect('credit_list')
+
+    if not amount.is_finite() or amount <= 0:
+        messages.error(request, 'Please enter a valid amount.')
+        return redirect('credit_list')
+
+    try:
+        # Lock the row so two tellers paying at once cannot both pass the balance check.
+        with transaction.atomic():
+            credit = get_object_or_404(CreditRecord.objects.select_for_update(), pk=pk, client=client)
+
             if amount > credit.remaining_balance:
                 messages.error(request, f'Amount exceeds remaining balance of ₱{credit.remaining_balance}.')
                 return redirect('credit_list')
-            
-            # Create payment record
+
             CreditPayment.objects.create(
                 client=client,
                 credit_record=credit,
                 amount=amount,
                 created_by=request.user
             )
-            
-            # Update remaining balance and status
+
             credit.remaining_balance -= amount
             if credit.remaining_balance <= 0:
                 credit.remaining_balance = 0
@@ -958,13 +1065,16 @@ def credit_add_payment(request, pk):
             else:
                 credit.status = 'partial'
             credit.save()
-            
-            messages.success(request, f'Payment of ₱{amount:.2f} recorded for {credit.customer_name}.')
-        except ValueError:
-            messages.error(request, 'Invalid amount. Please enter a number.')
-        except Exception as e:
-            messages.error(request, f'Error: {str(e)}')
-    
+            # No Sale row here: the CreditPayment is the record of this money
+            # (see test_credit_payment_does_not_create_fake_sale).
+
+        messages.success(request, f'Payment of ₱{amount:.2f} recorded for {credit.customer_name}.')
+    except Http404:
+        raise
+    except Exception:
+        logger.exception('credit payment failed for credit %s', pk)
+        messages.error(request, 'Something went wrong recording the payment. Nothing was saved.')
+
     return redirect('credit_list')
 
 
@@ -1006,7 +1116,7 @@ def client_list(request):
         return redirect('dashboard')
     
     clients = Client.objects.all()
-    today = timezone.now().date()
+    today = timezone.localdate()
     return render(request, 'clients.html', {
         'clients': clients,
         'today': today,
@@ -1037,7 +1147,7 @@ def client_add(request):
             name=name,
             subdomain=subdomain,
             subscription_status=subscription_status,
-            trial_end_date=timezone.now().date() + timedelta(days=trial_days) if subscription_status == 'trial' else None,
+            trial_end_date=timezone.localdate() + timedelta(days=trial_days) if subscription_status == 'trial' else None,
             notes=request.POST.get('notes', ''),
         )
         
@@ -1075,7 +1185,7 @@ def client_detail(request, pk):
     plans = SubscriptionPlan.objects.filter(is_active=True)
     
     # Compute next due date and amount
-    today = timezone.now().date()
+    today = timezone.localdate()
     next_due_date = client.paid_until_date if client.paid_until_date and client.paid_until_date >= today else today
     amount_due = client.monthly_rate
     
@@ -1115,7 +1225,7 @@ def client_edit(request, pk):
             client.paid_until_date = paid_until
         
         if client.subscription_status == 'trial':
-            client.trial_end_date = timezone.now().date() + timedelta(days=trial_days)
+            client.trial_end_date = timezone.localdate() + timedelta(days=trial_days)
         elif client.subscription_status == 'active':
             client.trial_end_date = None
         else:
@@ -1180,7 +1290,7 @@ def record_payment(request, pk):
         if plan_id and plan_id.isdigit():
             plan = get_object_or_404(SubscriptionPlan, pk=plan_id)
             if not paid_until:
-                paid_until = (timezone.now().date() + timedelta(days=plan.duration_days)).isoformat()
+                paid_until = (timezone.localdate() + timedelta(days=plan.duration_days)).isoformat()
         
         if not amount or not paid_until:
             messages.error(request, 'Amount and Paid Until date are required.')
@@ -1221,7 +1331,7 @@ def record_payment(request, pk):
 @login_required
 def my_subscription(request):
     client = get_client(request)
-    today = timezone.now().date()
+    today = timezone.localdate()
     payments = ClientPayment.objects.filter(client=client).select_related('plan', 'recorded_by')
     next_due_date = client.paid_until_date if client.paid_until_date and client.paid_until_date >= today else today
     amount_due = client.monthly_rate
@@ -1263,7 +1373,7 @@ def checkout(request, plan_id):
 def checkout_success(request, plan_id):
     plan = get_object_or_404(SubscriptionPlan, pk=plan_id, is_active=True)
     client = get_client(request)
-    today = timezone.now().date()
+    today = timezone.localdate()
 
     paid_until = max(client.paid_until_date, today) if client.paid_until_date else today
     paid_until += timedelta(days=plan.duration_days)
@@ -1342,7 +1452,7 @@ def paymongo_webhook(request):
                 plan = SubscriptionPlan.objects.filter(pk=plan_id, is_active=True).first()
 
                 if client and plan:
-                    today = timezone.now().date()
+                    today = timezone.localdate()
                     paid_until = max(client.paid_until_date, today) if client.paid_until_date else today
                     paid_until += timedelta(days=plan.duration_days)
 
@@ -1379,7 +1489,7 @@ def admin_dashboard(request):
         messages.error(request, "Access denied.")
         return redirect('dashboard')
 
-    today = timezone.now().date()
+    today = timezone.localdate()
     clients = Client.objects.all()
 
     total = clients.count()

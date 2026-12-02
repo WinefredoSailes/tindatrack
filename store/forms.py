@@ -94,6 +94,29 @@ class ProductForm(forms.ModelForm):
         if client:
             self.fields['category'].queryset = Category.objects.filter(client=client, is_active=True)
 
+    def clean_sku(self):
+        # SKU is unique but optional. Store NULL (not '') so several products can have none.
+        sku = (self.cleaned_data.get('sku') or '').strip()
+        return sku or None
+
+    def clean_selling_price(self):
+        price = self.cleaned_data['selling_price']
+        if price <= 0:
+            raise forms.ValidationError('Selling price must be greater than zero.')
+        return price
+
+    def clean_cost_price(self):
+        cost = self.cleaned_data.get('cost_price')
+        if cost is not None and cost < 0:
+            raise forms.ValidationError('Cost price cannot be negative.')
+        return cost
+
+    def clean_reorder_level(self):
+        level = self.cleaned_data.get('reorder_level')
+        if level is not None and level < 0:
+            raise forms.ValidationError('Reorder level cannot be negative.')
+        return level
+
 
 class PurchaseForm(forms.ModelForm):
     class Meta:
@@ -113,6 +136,26 @@ class PurchaseForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         if client:
             self.fields['product'].queryset = Product.objects.filter(client=client, is_active=True)
+
+    def clean_quantity(self):
+        quantity = self.cleaned_data['quantity']
+        if quantity < 1:
+            raise forms.ValidationError('Quantity must be at least 1.')
+        return quantity
+
+    def clean_unit_cost(self):
+        cost = self.cleaned_data['unit_cost']
+        if cost < 0:
+            raise forms.ValidationError('Unit cost cannot be negative.')
+        return cost
+
+    def clean(self):
+        cleaned = super().clean()
+        purchase_date = cleaned.get('purchase_date')
+        expiry = cleaned.get('expiry_date')
+        if purchase_date and expiry and expiry < purchase_date:
+            self.add_error('expiry_date', 'Expiry date cannot be before the purchase date.')
+        return cleaned
 
 
 class SaleForm(forms.Form):

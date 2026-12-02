@@ -2,6 +2,11 @@ from django.urls import path
 from . import views
 
 urlpatterns = [
+    # PWA (service worker must live at the root to control the whole app)
+    path('sw.js', views.service_worker, name='service_worker'),
+    path('manifest.webmanifest', views.pwa_manifest, name='pwa_manifest'),
+    path('offline/', views.offline, name='offline'),
+
     # Auth
     path('login/', views.login_view, name='login'),
     path('logout/', views.logout_view, name='logout'),

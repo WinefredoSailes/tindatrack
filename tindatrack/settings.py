@@ -20,6 +20,16 @@ DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 
 ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', '*').split(',')
 
+# Hosted (DEBUG off) behind Render's HTTPS proxy: trust the forwarded scheme and tighten headers.
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = 'same-origin'
+    X_FRAME_OPTIONS = 'DENY'
+    # Set SECURE_COOKIES=False only when serving DEBUG=False over plain http (e.g. a local test).
+    SESSION_COOKIE_SECURE = os.environ.get('SECURE_COOKIES', 'True') == 'True'
+    CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
+
 # Application definition
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -90,7 +100,8 @@ USE_TZ = True
 STATIC_URL = '/static/'
 STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+# WhiteNoise serves files straight from STATICFILES_DIRS, so the app works without collectstatic.
+WHITENOISE_USE_FINDERS = True
 
 MEDIA_URL = 'media/'
 MEDIA_ROOT = BASE_DIR / 'media'
@@ -105,6 +116,24 @@ LOGOUT_REDIRECT_URL = 'login'
 # Session configuration
 SESSION_COOKIE_AGE = 86400  # 24 hours
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+
+# Log server errors (500s) to the console so they show up in Render logs.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler'},
+    },
+    'loggers': {
+        'django.request': {'handlers': ['console'], 'level': 'ERROR', 'propagate': False},
+        'store': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+    },
+}
+
+# Fast password hashing for the test suite only.
+import sys as _sys
+if len(_sys.argv) > 1 and _sys.argv[1] == 'test':
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 
 # PayMongo (get keys at https://dashboard.paymongo.com)
 # Set these as environment variables in Render dashboard or .env file for local dev

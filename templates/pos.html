@@ -349,19 +349,23 @@
         document.getElementById('confirmModal').classList.add('hidden');
     }
 
+    // Prevents a double tap from recording the same sale twice.
+    let saleInProgress = false;
+
     function processSale() {
-        if (cart.length === 0) return;
+        if (cart.length === 0 || saleInProgress) return;
         closeConfirmModal();
 
         const paymentType = document.getElementById('paymentType').value;
         const customerName = document.getElementById('creditCustomerName').value;
-        
+
         // Validate credit has customer name
         if (paymentType === 'credit' && !customerName.trim()) {
             alert('Please enter customer name for credit / utang.');
             return;
         }
 
+        saleInProgress = true;
         fetch('{% url "process_sale" %}', {
             method: 'POST',
             headers: {
@@ -374,7 +378,10 @@
                 customer_name: customerName
             })
         })
-        .then(response => response.json())
+        .then(response => response.json().catch(() => ({
+            success: false,
+            error: 'Server returned an unexpected response (HTTP ' + response.status + '). Nothing was recorded.'
+        })))
         .then(data => {
             if (data.success) {
                 if (paymentType === 'credit') {
@@ -395,7 +402,10 @@
             }
         })
         .catch(error => {
-            alert('Error processing sale: ' + error);
+            alert('Error processing sale: ' + error + '\nCheck your connection and try again.');
+        })
+        .finally(() => {
+            saleInProgress = false;
         });
     }
 
